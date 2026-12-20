@@ -34,6 +34,7 @@ import tempfile
 import tarfile
 import gzip
 import os
+import csv
 import json
 import re
 import boto3
@@ -572,8 +573,19 @@ def docking_process_batch(summary_queue, scenario, items, temp_dir):
     batched_item = {
         'items': items,
         'program': scenario['program'],
+        'program_long': scenario['program_long'],
         'execution_type': DOCKING_PROGRAMS[scenario['program']]['ligands'],
-        'scenario_key': scenario['key']
+        'scenario_key': scenario['key'],
+        # A batched run needs the same inputs, tools and limits that a single
+        # run does: the common setup copies the input files, and the runner
+        # reads the timeout. Every item of one scenario carries identical
+        # values for these, so the first is the source for the batch.
+        'config_path': items[0]['config_path'],
+        'input_files_dir': items[0]['input_files_dir'],
+        'tools_path': items[0]['tools_path'],
+        'threads_per_docking': items[0]['threads_per_docking'],
+        'timeout': items[0]['timeout'],
+        'temp_dir': items[0]['temp_dir'],
     }
 
     for item in batched_item['items']:
@@ -658,7 +670,18 @@ def docking_process_batch(summary_queue, scenario, items, temp_dir):
             logging.error(reason)
 
         if ret != None:
-            if ret.returncode == 0:
+            # A batched engine may report a per-ligand failure by exiting
+            # nonzero while still having docked the rest. At the scale this
+            # runs at some ligands always fail, so for such a program the
+            # results are read either way and the completion handler decides
+            # which items succeeded. Without this, one bad ligand would
+            # discard every other ligand in its batch.
+            partial = DOCKING_PROGRAMS[batched_item['program']].get('partial_results', False)
+            if ret.returncode == 0 or partial:
+                if ret.returncode != 0:
+                    logging.warning(f"Nonzero return code for batched execution of "
+                                    f"{batched_item['program']}; reading per-ligand results")
+                    logging.warning(f"stderr:{ret.stderr}\n")
                 process_docking_completion_batch(batched_item, ret)
             else:
                 reason = f"Non zero return code for batched execution"
@@ -674,9 +697,10 @@ def docking_process_batch(summary_queue, scenario, items, temp_dir):
                 output_f.write(f"STDOUT:\n{ret.stdout}\n")
                 output_f.write(f"STDERR:\n{ret.stderr}\n")
 
-
-        print(f"processing - done in {batched_item['seconds']}")
+        # Timed the same way a single run is: the duration is recorded by the
+        # common cleanup, so it is not available to print before that runs.
         docking_process_clean_common(batched_item)
+        print(f"processing batch - done in {batched_item['seconds']}")
 
     else:
         logging.error(f"Invalid ligand processing model for program {scenario['program']}")
@@ -2465,6 +2489,138 @@ def docking_finish_vina(item, ret):
         item['log']['reason'] = f"Could not find score"
         logging.error(item['log']['reason'])
 
+## Shoal
+
+def shoal_executable(tools_path):
+    """The bundled Shoal executable, which lives in its own directory.
+
+    Shoal ships as a bundle: the executable needs the libraries beside it,
+    so it is not a single file in `tools/bin` the way the Vina family is.
+    """
+    name = "shoal.exe" if os.name == "nt" else "shoal"
+    bundled = Path(tools_path) / "shoal" / name
+    return str(bundled) if bundled.is_file() else str(Path(tools_path) / name)
+
+
+def docking_start_shoal(batch_item):
+    """Dock a whole batch of ligands in one GPU process.
+
+    This is the reason Shoal is a batched program rather than a single one.
+    It builds the receptor maps once and amortises its OpenCL setup across
+    every ligand in the launch, so the cost of the second ligand is a small
+    fraction of the cost of the first. Docking them one process at a time
+    would pay that setup again for each one and give up the speed.
+
+    The batch is handed over as an index of prepared PDBQT paths. Those
+    paths are copies, not the originals: Shoal names each output after its
+    input's basename, and two collections in one batch can hold the same
+    ligand name, so the position in the batch is what keeps them distinct.
+    """
+    work = Path(batch_item['tmp_run_dir_input'])
+    staging = work / "shoal-ligands"
+    staging.mkdir(parents=True, exist_ok=True)
+
+    config = {}
+    with open(batch_item['config_path']) as config_file:
+        for line in config_file:
+            key, value = read_config_line(line)
+            if key and not key.startswith("#"):
+                config[key] = value
+    missing = [key for key in ('receptor', 'center_x', 'center_y', 'center_z',
+                               'size_x', 'size_y', 'size_z') if key not in config]
+    if missing:
+        raise RuntimeError(f"Shoal needs {', '.join(missing)} in the scenario configuration")
+
+    index = work / "shoal-index.txt"
+    with open(index, "w") as index_file:
+        for position, item in enumerate(batch_item['items']):
+            staged = staging / f"{position}_{Path(item['ligand_path']).name}"
+            shutil.copyfile(item['ligand_path'], staged)
+            # What Shoal will call this ligand's pose, and the key its row in
+            # the score summary is found under.
+            item['shoal_key'] = staged.name
+            item['shoal_pose'] = f"{staged.stem}_out.pdbqt"
+            index_file.write(f"{staged}\n")
+
+    batch_item['shoal_output_dir'] = work / "shoal-out"
+    batch_item['shoal_summary'] = batch_item['shoal_output_dir'] / "scores.csv"
+
+    cmd = [
+        shoal_executable(batch_item['tools_path']),
+        '--receptor', config['receptor'],
+        '--ligand-index', str(index),
+        '--out-dir', str(batch_item['shoal_output_dir']),
+        '--summary', str(batch_item['shoal_summary']),
+        '--scoring', config.get('scoring', "vina"),
+        '--num-modes', config.get('num_modes', "9"),
+        '--center', config['center_x'], config['center_y'], config['center_z'],
+        '--size', config['size_x'], config['size_y'], config['size_z'],
+    ]
+    # Search budget. Shoal's starts and steps are not Vina's exhaustiveness
+    # and carry no numerical equivalence to it, so exhaustiveness is not
+    # translated into them: a scenario either sets them or takes the
+    # engine's own defaults.
+    for key, option in (('starts', '--starts'), ('steps', '--steps'),
+                        ('seed', '--seed'), ('shoal_device', '--device'),
+                        ('shoal_workers', '--workers'), ('shoal_batch', '--batch')):
+        if config.get(key):
+            cmd.extend((option, config[key]))
+    return cmd
+
+
+def docking_finish_shoal(batch_item, ret):
+    """Reads the score summary and settles every ligand in the batch.
+
+    One ligand failing does not fail the batch. Shoal records a per-ligand
+    status and exits nonzero if any of them failed, so the summary is what
+    says which succeeded, and the poses of the rest are still usable.
+    """
+    summary = batch_item['shoal_summary']
+    if not os.path.exists(summary):
+        reason = "Shoal wrote no score summary"
+        for item in batch_item['items']:
+            item['log']['reason'] = reason
+        logging.error(reason)
+        return
+
+    rows = {}
+    with open(summary, newline='') as summary_file:
+        for row in csv.DictReader(summary_file):
+            rows[os.path.basename((row.get('ligand') or "").replace("\\", "/"))] = row
+
+    docked = 0
+    for item in batch_item['items']:
+        row = rows.get(item['shoal_key'])
+        if row is None:
+            item['log']['reason'] = "Shoal did not report this ligand"
+            logging.error(f"{item['ligand_key']}: {item['log']['reason']}")
+            continue
+        if (row.get('status') or "").strip() != "ok":
+            item['log']['reason'] = (row.get('error') or row.get('status')
+                                     or "Shoal reported no status").strip()
+            logging.error(f"{item['ligand_key']}: {item['log']['reason']}")
+            continue
+        pose = row.get('pose_path') or ""
+        if not pose or not os.path.exists(pose):
+            pose = os.path.join(batch_item['shoal_output_dir'], item['shoal_pose'])
+        if not os.path.exists(pose):
+            item['log']['reason'] = "Shoal reported a pose it did not write"
+            logging.error(f"{item['ligand_key']}: {item['log']['reason']}")
+            continue
+        try:
+            item['score'] = float(row['best_score'])
+        except (KeyError, TypeError, ValueError):
+            item['log']['reason'] = f"Could not read score for {item['ligand_key']}"
+            logging.error(item['log']['reason'])
+            continue
+        shutil.copyfile(pose, item['output_path'])
+        item['status'] = "success"
+        docked += 1
+
+    if docked:
+        batch_item['status'] = "success"
+
+
 ## smina
 
 def docking_start_smina(task):
@@ -4058,6 +4214,14 @@ DOCKING_PROGRAMS = {
         'start': docking_start_glide_htvs,
         'end': docking_finish_glide_htvs,
         'ligands': 'single',
+    },
+    'shoal': {
+        'start': docking_start_shoal,
+        'end': docking_finish_shoal,
+        'ligands': "batch",
+        # Shoal exits nonzero when any ligand in the batch failed, and still
+        # writes the poses and scores of the ones that did not.
+        'partial_results': True
     },
     'qvina02': {
         'start': docking_start_vina,
